@@ -22,7 +22,7 @@ const toRoot = async (page: import('@playwright/test').Page) => {
   await expect(page.getByRole('button', { name: 'Add Budget' })).toBeVisible()
 }
 
-test('duplicates a budget with its entries, notes and links', async ({ page }) => {
+test('duplicates a budget with its entries and notes, but not links or paid ticks', async ({ page }) => {
   const worth = unique('Net worth')
   const name = unique('March')
   await addBudget(page, worth, 'Savings & debts')
@@ -67,7 +67,8 @@ test('duplicates a budget with its entries, notes and links', async ({ page }) =
   const main = page.locator('main')
   await expect(main).toContainText('+ £ 2,250.00')
   await expect(main).toContainText('Due on the 1st')
-  await expect(main).toContainText('→ Cash ISA')
+  // Its links aren't copied, or the ISA would seem to be paid into twice a month.
+  await expect(main).not.toContainText('→ Cash ISA')
   // A copy is usually next month's, so nothing in it is paid yet.
   await expect(main).not.toContainText('✓ Paid')
 
@@ -78,6 +79,10 @@ test('duplicates a budget with its entries, notes and links', async ({ page }) =
   await page.keyboard.press('Escape')
   await expect(page.locator('header h1')).toHaveText(`${name} next copy`)
   await expect.poll(() => rowNames(page)).toEqual(['Salary', 'Bonus', 'Rent', 'To ISA'])
+
+  await toRoot(page)
+  await page.getByRole('link', { name: new RegExp(worth) }).tap()
+  await expect(main).toContainText(`£ 250.00 a month from ${name}`)
 })
 
 test('exports a budget, and everything, as CSV', async ({ page }) => {

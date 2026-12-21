@@ -4,6 +4,13 @@ import { Header } from '../components/Header'
 import { useSignedIn } from '../components/RequireAuth'
 import { pb } from '../lib/pb'
 
+/** Only blames the email and password when the server has turned them down. */
+function signInProblem(status?: number): string {
+  if (status === 400) return 'Could not sign in. Check your email and password.'
+  if (status === 429) return 'Too many attempts. Wait a minute, then try again.'
+  return "Couldn't reach the server. Please try again."
+}
+
 export function Login() {
   const signedIn = useSignedIn()
   const [email, setEmail] = useState('')
@@ -19,8 +26,8 @@ export function Login() {
     setError('')
     try {
       await pb.collection('users').authWithPassword(email, password)
-    } catch {
-      setError('Could not sign in. Check your email and password.')
+    } catch (error) {
+      setError(signInProblem((error as { status?: number }).status))
       setBusy(false)
     }
   }
