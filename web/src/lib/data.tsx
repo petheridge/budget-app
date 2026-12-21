@@ -28,28 +28,67 @@ function useRecords<T extends Stored>(
   // Folders, budgets and entries have a user-set order; snapshots are kept by date.
   const order = ordered ? byOrder : byCreated
 
+  const latest = useRef(records)
+  latest.current = records
+  // When each record last changed here, counted in steps, so that a slow reload can't
+  // put back what it read before the change.
+  const changes = useRef({ step: 0, applied: 0, at: new Map<string, number>() }).current
+  const changed = useCallback(
+    (ids: Iterable<string>) => {
+      changes.step++
+      for (const id of ids) changes.at.set(id, changes.step)
+    },
+    [changes],
+  )
+
+  /**
+   * Fetches every record, and gives back a function that shows them. Records changed
+   * since the fetch began stay as they are, and so does a newer fetch already shown.
+   */
   const load = useCallback(async () => {
-    setRecords(await service.getFullList({ sort: ordered ? 'sort_order,created' : 'created' }))
-  }, [service, ordered])
+    const started = ++changes.step
+    const fetched = await service.getFullList({ sort: ordered ? 'sort_order,created' : 'created' })
+    return () => {
+      if (started < changes.applied) return
+      changes.applied = started
+      const newer = new Set([...changes.at].filter(([, step]) => step > started).map(([id]) => id))
+      setRecords((current) =>
+        [...fetched.filter((r) => !newer.has(r.id)), ...current.filter((r) => newer.has(r.id))].sort(order),
+      )
+    }
+  }, [service, ordered, order, changes])
 
   const upsert = useCallback(
     (record: T) => {
+      changed([record.id])
       setRecords((current) => [...current.filter((r) => r.id !== record.id), record].sort(order))
     },
-    [order],
+    [order, changed],
   )
 
-  const drop = useCallback((id: string) => {
-    setRecords((current) => current.filter((r) => r.id !== id))
-  }, [])
+  const drop = useCallback(
+    (id: string) => {
+      changed([id])
+      setRecords((current) => current.filter((r) => r.id !== id))
+    },
+    [changed],
+  )
 
-  const dropWhere = useCallback((test: (record: T) => boolean) => {
-    setRecords((current) => current.filter((r) => !test(r)))
-  }, [])
+  const dropWhere = useCallback(
+    (test: (record: T) => boolean) => {
+      changed(latest.current.filter(test).map((r) => r.id))
+      setRecords((current) => current.filter((r) => !test(r)))
+    },
+    [changed],
+  )
 
-  const updateWhere = useCallback((test: (record: T) => boolean, change: (record: T) => T) => {
-    setRecords((current) => current.map((r) => (test(r) ? change(r) : r)))
-  }, [])
+  const updateWhere = useCallback(
+    (test: (record: T) => boolean, change: (record: T) => T) => {
+      changed(latest.current.filter(test).map((r) => r.id))
+      setRecords((current) => current.map((r) => (test(r) ? change(r) : r)))
+    },
+    [changed],
+  )
 
   useEffect(() => {
     const subscription = service.subscribe('*', ({ action, record }) => {
@@ -65,6 +104,7 @@ function useRecords<T extends Stored>(
   const applySortOrders = useCallback(
     (orders: Map<string, number>) => {
       const moved = records.filter((r) => orders.has(r.id) && orders.get(r.id) !== r.sort_order)
+      changed(moved.map((r) => r.id))
       setRecords((current) =>
         current
           .map((r) => (orders.has(r.id) ? { ...r, sort_order: orders.get(r.id)! } : r))
@@ -72,7 +112,7 @@ function useRecords<T extends Stored>(
       )
       return Promise.all(moved.map((r) => service.update(r.id, { sort_order: orders.get(r.id) })))
     },
-    [records, service, order],
+    [records, service, order, changed],
   )
 
   return { records, service, load, upsert, drop, dropWhere, updateWhere, applySortOrders }
@@ -122,7 +162,17 @@ function useStore() {
 
   const refresh = useCallback(async () => {
     try {
-      await Promise.all([loadFolders(), loadBudgets(), loadEntries(), loadSnapshots()])
+      // Renewing the sign-in keeps it alive for as long as the app gets used. Nothing is
+      // shown unless that worked: once it has expired, the server answers with empty
+      // lists rather than an error, which would look as if everything had gone.
+      const [, ...show] = await Promise.all([
+        pb.collection('users').authRefresh(),
+        loadFolders(),
+        loadBudgets(),
+        loadEntries(),
+        loadSnapshots(),
+      ])
+      for (const showRecords of show) showRecords()
       setStatus('ready')
     } catch (error) {
       if ((error as { status?: number }).status === 401) pb.authStore.clear()
@@ -133,13 +183,6 @@ function useStore() {
 
   useEffect(() => {
     void refresh()
-    // Keeps the session alive for as long as the app gets used.
-    pb.collection('users')
-      .authRefresh()
-      .catch((error) => {
-        if (error.status === 401) pb.authStore.clear()
-      })
-
     // Catch up on whatever was missed while disconnected or in the background.
     const onVisible = () => {
       if (document.visibilityState === 'visible') void refresh()
@@ -186,9 +229,9 @@ function useStore() {
    * Makes a waiting delete final. Resolves once the server has answered, so that a
    * write which follows (such as a new value for the same saving) lands after it.
    */
-  const commitDelete = (): Promise<unknown> => {
+  const commitDelete = (): Promise<PromiseSettledResult<unknown>[]> => {
     const pending = pendingDelete.current
-    if (!pending) return Promise.resolve()
+    if (!pending) return Promise.resolve([])
     window.clearTimeout(pending.timer)
     pendingDelete.current = null
     const { kind, id } = pending
@@ -317,6 +360,11 @@ function useStore() {
     },
     /** Only offered for empty budgets, so no entry ends up with the wrong kind of type. */
     async setBudgetKind(id: string, kind: BudgetKind) {
+      // The budget may only look empty because its last entry is waiting to be deleted.
+      // Undo mustn't bring that back into the wrong kind of budget, and nor must a
+      // delete that fails (which has already been reported).
+      const deletes = await commitDelete()
+      if (deletes.some((result) => result.status === 'rejected')) return
       budgets.upsert(await budgets.service.update(id, { kind }))
     },
     async renameBudget(id: string, name: string) {
@@ -331,7 +379,8 @@ function useStore() {
     },
     /**
      * Copies a budget and its entries into the same folder, as "Name copy", and gives
-     * back the copy's id. Paid ticks aren't copied: a copy is usually next month's.
+     * back the copy's id. Paid ticks aren't copied: a copy is usually next month's. Nor
+     * are links, or a saving would seem to be paid into once for each copy.
      * If an entry fails part-way, what was copied stays (it can be deleted, with Undo).
      */
     async duplicateBudget(id: string): Promise<string> {
@@ -349,7 +398,7 @@ function useStore() {
       for (const entry of entries.records.filter((e) => e.budget === id && e.id !== hiddenId)) {
         const { name, amount_pence, type, note, sort_order } = entry
         entries.upsert(
-          await entries.service.create({ budget: copy.id, name, amount_pence, type, note, sort_order, link: entry.link ?? '' }),
+          await entries.service.create({ budget: copy.id, name, amount_pence, type, note, sort_order }),
         )
       }
       return copy.id

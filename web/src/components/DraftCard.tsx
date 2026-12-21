@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { FolderIcon } from './icons'
+import { useUnsaved } from './useUnsaved'
 
 /**
  * A new budget or folder typed straight into the list, as a card at the end, the
@@ -20,6 +21,7 @@ export function DraftCard({
   onSave: (name: string) => Promise<void>
   onDone: () => void
 }) {
+  const unsaved = useUnsaved()
   const [name, setName] = useState('')
   const [error, setError] = useState('')
   const cardRef = useRef<HTMLDivElement>(null)
@@ -32,8 +34,14 @@ export function DraftCard({
     cardRef.current?.scrollIntoView({ block: 'nearest' })
   }, [])
 
+  function cancel() {
+    unsaved.clear()
+    onDone()
+  }
+
   async function commit() {
     if (saving.current) return
+    unsaved.clear()
     const trimmed = name.trim()
     if (!trimmed) {
       onDone()
@@ -45,6 +53,7 @@ export function DraftCard({
       onDone()
     } catch {
       saving.current = false
+      unsaved.failed(trimmed)
       setError("Couldn't save. Press Return to try again.")
     }
   }
@@ -65,7 +74,7 @@ export function DraftCard({
   }, [])
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.key === 'Escape') onDone()
+    if (event.key === 'Escape') cancel()
     if (event.key !== 'Enter') return
     event.preventDefault()
     void commit()
@@ -100,7 +109,7 @@ export function DraftCard({
       <button
         type="button"
         aria-label="Cancel"
-        onClick={onDone}
+        onClick={cancel}
         className="my-3 flex w-10 shrink-0 items-center justify-center border-l border-line text-xl text-muted"
       >
         ×

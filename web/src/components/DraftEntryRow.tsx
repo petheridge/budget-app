@@ -3,6 +3,7 @@ import { useData } from '../lib/data'
 import { entryTypeLabels } from '../lib/entryTypes'
 import { evaluateAmount, typeColour, type EntryType } from '../lib/money'
 import { AmountField } from './AmountPad'
+import { useUnsaved } from './useUnsaved'
 
 /**
  * A new entry typed straight into the list, rather than in a pop-up, so the
@@ -21,6 +22,7 @@ export function DraftEntryRow({
   onDone: () => void
 }) {
   const { createEntry } = useData()
+  const unsaved = useUnsaved()
   const [name, setName] = useState('')
   const [amount, setAmount] = useState('')
   const [padOpen, setPadOpen] = useState(false)
@@ -34,8 +36,14 @@ export function DraftEntryRow({
     rowRef.current?.scrollIntoView({ block: 'nearest' })
   }, [])
 
+  function cancel() {
+    unsaved.clear()
+    onDone()
+  }
+
   async function commit() {
     if (saving.current) return
+    unsaved.clear()
     const trimmed = name.trim()
     if (!trimmed) {
       onDone()
@@ -44,6 +52,7 @@ export function DraftEntryRow({
     const result = evaluateAmount(amount)
     if (result && !result.ok) {
       setError(result.error)
+      unsaved.failed(trimmed)
       setPadOpen(true)
       return
     }
@@ -54,6 +63,7 @@ export function DraftEntryRow({
       onDone()
     } catch {
       saving.current = false
+      unsaved.failed(trimmed)
       setError("Couldn't save. Press Save to try again.")
       setPadOpen(true)
     }
@@ -73,7 +83,7 @@ export function DraftEntryRow({
   }, [])
 
   function onNameKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.key === 'Escape') onDone()
+    if (event.key === 'Escape') cancel()
     if (event.key !== 'Enter') return
     event.preventDefault()
     // Closes the iPhone keyboard, and the app's keypad opens in its place.
@@ -137,7 +147,7 @@ export function DraftEntryRow({
       <button
         type="button"
         aria-label="Cancel"
-        onClick={onDone}
+        onClick={cancel}
         className="my-3 flex w-10 shrink-0 items-center justify-center border-l border-line text-xl text-muted"
       >
         ×
